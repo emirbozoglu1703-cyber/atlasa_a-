@@ -14,6 +14,9 @@ import android.os.SystemClock;
 import android.provider.Settings;
 import android.webkit.JavascriptInterface;
 
+import android.content.ComponentName;
+import androidx.core.app.NotificationManagerCompat;
+
 /**
  * Odak modu sırasında telefonun "Rahatsız Etmeyin" modunu açar (yalnızca alarmlar çalar),
  * seans bitince önceki ayara döner. Web sayfası window.AtlasNative üzerinden çağırır.
@@ -58,6 +61,42 @@ public class FocusShield {
         context.startActivity(intent);
     }
 
+    /** Kullanıcı "Bildirim erişimi" verdi mi (gelen bildirimleri gizlemek için). */
+    @JavascriptInterface
+    public boolean hasListenerAccess() {
+        return NotificationManagerCompat.getEnabledListenerPackages(context)
+            .contains(context.getPackageName());
+    }
+
+    /** Bildirim erişimi ekranını açar; kullanıcı ATLAS AI'ı açmalı. */
+    @JavascriptInterface
+    public void openListenerSettings() {
+        Intent intent;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            intent = new Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS);
+            intent.putExtra(
+                Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME,
+                new ComponentName(context, AtlasNotificationListener.class).flattenToString()
+            );
+        } else {
+            intent = new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS);
+        }
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            context.startActivity(intent);
+        } catch (RuntimeException e) {
+            Intent fallback = new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS);
+            fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            context.startActivity(fallback);
+        }
+    }
+
+    /** Bu seansta gizlenen bildirim sayısı. */
+    @JavascriptInterface
+    public int hushedCount() {
+        return AtlasNotificationListener.hushedCount(context);
+    }
+
     @JavascriptInterface
     public boolean isActive() {
         return prefs(context).getBoolean(KEY_ACTIVE, false);
@@ -66,18 +105,25 @@ public class FocusShield {
     /** Bildirimleri engeller; en geç {@code minutes} dakika sonra kendiliğinden kapanır. */
     @JavascriptInterface
     public boolean start(int minutes) {
-        if (!hasAccess()) return false;
-        NotificationManager nm = context.getSystemService(NotificationManager.class);
-        SharedPreferences p = prefs(context);
-        if (!p.getBoolean(KEY_ACTIVE, false)) {
-            p.edit()
-                .putInt(KEY_PREVIOUS, nm.getCurrentInterruptionFilter())
-                .putBoolean(KEY_ACTIVE, true)
-                .apply();
-        }
-        nm.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_ALARMS);
-
+        boolean dnd = hasAccess();
+        boolean listener = hasListenerAccess();
+        if (!dnd && !listener) return false;
         long delayMs = Math.max(1, Math.min(minutes, 24 * 60)) * 60_000L + 30_000L;
+        if (dnd) {
+            NotificationManager nm = context.getSystemService(NotificationManager.class);
+            SharedPreferences p = prefs(context);
+            if (!p.getBoolean(KEY_ACTIVE, false)) {
+                p.edit()
+                    .putInt(KEY_PREVIOUS, nm.getCurrentInterruptionFilter())
+                    .putBoolean(KEY_ACTIVE, true)
+                    .apply();
+            }
+            nm.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_ALARMS);
+        }
+        if (listener) {
+            AtlasNotificationListener.begin(context, System.currentTimeMillis() + delayMs);
+        }
+
         handler.removeCallbacks(autoStop);
         handler.postDelayed(autoStop, delayMs);
         scheduleAlarm(delayMs);
@@ -94,6 +140,7 @@ public class FocusShield {
 
     /** Odak modu bizim açtığımız Rahatsız Etmeyin'i kapatır; başka bir şeye dokunmaz. */
     static void restore(Context context) {
+        AtlasNotificationListener.end(context);
         SharedPreferences p = prefs(context);
         if (!p.getBoolean(KEY_ACTIVE, false)) return;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
